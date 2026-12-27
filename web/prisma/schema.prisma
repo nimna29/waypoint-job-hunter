@@ -1,0 +1,1284 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+/// Application tracking states (mirrors the user's Notion workflow)
+enum Status {
+  NEW // discovered by a search, not yet triaged
+  IN_PROGRESS // preparing the application
+  APPLIED
+  GOT_REPLY
+  INTERVIEW
+  SELECTED
+  NOT_SELECTED
+  GHOSTED
+  ARCHIVED // dismissed / not pursuing
+}
+
+enum WorkMode {
+  ONSITE
+  HYBRID
+  REMOTE
+  UNKNOWN
+}
+
+/// Which table the job appears in on the dashboard
+enum Bucket {
+  SCOTLAND // top priority
+  UK // rest of UK, any work mode
+  INTERNATIONAL_REMOTE // outside UK, remote only, fit >= 6.0
+  /// --- the ABROAD side (2026-11-02): relocating on a work-visa route ---
+  ABROAD_IRELAND // Critical Skills Employment Permit
+  ABROAD_EUROPE // EU Blue Card and national skilled-worker permits
+  ABROAD_WORLD // New Zealand, Australia, Canada and the rest
+}
+
+enum EmploymentType {
+  FULL_TIME
+  INTERNSHIP
+  GRADUATE_SCHEME
+  PLACEMENT
+  APPRENTICESHIP
+  CONTRACT
+  PART_TIME
+  TEMPORARY
+  UNKNOWN
+}
+
+/// How much prior experience the role demands. Separate axis from EmploymentType:
+/// a permanent full-time job can still be entry level.
+enum ExperienceLevel {
+  INTERN // student / placement / summer
+  ENTRY // no experience required
+  GRADUATE // graduate scheme or explicitly for new graduates
+  JUNIOR // 0-2 years
+  MID // 2-5 years
+  SENIOR // 5+ years, or Senior/Staff/Lead/Principal in the title
+  UNKNOWN
+}
+
+enum SponsorshipStatus {
+  AVAILABLE
+  NOT_AVAILABLE
+  UNKNOWN
+}
+
+/// Whether the posting demands a driving licence. REQUIRED is refused only when the
+/// user's limits say they hold none (lib/limits.ts); DESIRABLE is only a note.
+enum DrivingRequirement {
+  NOT_MENTIONED
+  DESIRABLE
+  REQUIRED
+}
+
+/// What happened the last time the apply link was opened and read.
+/// BLOCKED / GONE / FAILED are the cases where the user has to save the page as a
+/// PDF themselves, so the dashboard shows them as an explicit "needs a PDF" badge.
+enum LinkCheck {
+  NOT_CHECKED // nobody has tried the link yet
+  OK // page read, description captured
+  BLOCKED // 403 / 429 - Cloudflare and friends. Needs the PDF route
+  GONE // 404 / 410 - the posting has been taken down
+  FAILED // timeout, DNS, or a page with nothing readable on it
+  PDF_ADDED // was blocked, then the user uploaded the PDF - text recovered
+  NO_LINK // added by hand with no URL at all
+}
+
+/// Which side of the search a job belongs to. Added 2026-10-01 at the user's
+/// request: IT is the career and stays primary; OTHER is the backup plan -
+/// warehouse, production, CNC and machining, hydraulics and workshop work -
+/// kept on its own board so the two never mix. See profile/other-jobs-profile.md.
+enum JobTrack {
+  IT
+  OTHER
+  /// Jobs Abroad (2026-11-02): roles outside the home country that come with a
+  /// work-permit route. Its own tab, own rules.
+  ABROAD
+}
+
+enum JobCategory {
+  SOFTWARE_ENGINEERING
+  SECURITY
+  DATA_AI
+  DEVOPS_CLOUD
+  IT_SUPPORT
+  /// --- the OTHER track ---
+  WAREHOUSE // operative, picker packer, parcel sorter, goods in
+  PRODUCTION // production, assembly and machine operatives
+  MACHINING // CNC, lathe, milling, setter-operator, trainee machinist
+  HYDRAULICS_WORKSHOP // hydraulic hose assembly, workshop technician, fitter's mate
+  OTHER
+}
+
+enum AttachmentKind {
+  JOB_DESCRIPTION_PDF
+  SCREENSHOT
+  TAILORED_CV
+  COVER_LETTER
+  CORRESPONDENCE
+  OTHER
+}
+
+enum ActivityType {
+  CREATED
+  STATUS_CHANGED
+  NOTE_EDITED
+  ATTACHMENT_ADDED
+  ATTACHMENT_REMOVED
+  SCORED
+  DOCUMENT_GENERATED
+  FIELD_UPDATED
+}
+
+// ---------------------------------------------------------------------------
+// Core
+// ---------------------------------------------------------------------------
+
+model Job {
+  id String @id @default(cuid())
+
+  // --- identity -----------------------------------------------------------
+  title      String
+  company    String  @default("")
+  companyUrl String?
+
+  // --- location -----------------------------------------------------------
+  location    String   @default("") // as written in the posting
+  city        String?
+  region      String? // Scotland / England / Wales / NI / <country subdivision>
+  country     String   @default("United Kingdom")
+  countryCode String   @default("GB")
+  workMode    WorkMode @default(UNKNOWN)
+  bucket      Bucket
+  /// Jobs Abroad only: the work permit the job would be done on, in words -
+  /// "Ireland Critical Skills Employment Permit (SOC 2136)". Required by the importer there.
+  visaRoute   String?
+
+  // --- classification -----------------------------------------------------
+  /// IT is the default, so every job that existed before the switch stays on the IT board.
+  track           JobTrack        @default(IT)
+  employmentType  EmploymentType  @default(UNKNOWN)
+  category        JobCategory     @default(SOFTWARE_ENGINEERING)
+  seniority       String? // free text, as written in the posting
+  experienceLevel ExperienceLevel @default(UNKNOWN)
+  tags            String[]        @default([])
+
+  // --- compensation -------------------------------------------------------
+  salaryMin      Int?
+  salaryMax      Int?
+  salaryCurrency String? @default("GBP")
+  salaryPeriod   String? // year / day / hour
+  salaryRaw      String?
+
+  // --- links --------------------------------------------------------------
+  /// THE exact link to the job post. Never a search page.
+  /// Optional only for manually-added jobs, where the source may be an uploaded PDF.
+  applyUrl    String?
+  source      String // indeed | linkedin | reed | s1jobs | company | manual | ...
+  sourceJobId String?
+  /// Stable natural key for idempotent upserts: sha1(source + applyUrl)
+  dedupeKey   String  @unique
+
+  // --- dates --------------------------------------------------------------
+  postedAt     DateTime?
+  closingAt    DateTime?
+  discoveredAt DateTime  @default(now())
+
+  // --- content ------------------------------------------------------------
+  /// Full job description, markdown. Filled from the source or pasted by the user.
+  description String? @db.Text
+  summary     String? @db.Text
+
+  // --- hiring-manager fit assessment --------------------------------------
+  fitScore         Float?
+  fitVerdict       String? // Exceptional | Strong | Good | Worth a shot | Marginal | Skip
+  /// { role: {score, note}, stack: {...}, seniority, eligibility, value, winprob }
+  fitBreakdown     Json?
+  fitRationale     String?   @db.Text
+  strengths        String[]  @default([])
+  gaps             String[]  @default([])
+  redFlags         String[]  @default([])
+  keywordsToMirror String[]  @default([])
+  /// true when scored from title/company only, without a full description
+  provisional      Boolean   @default(false)
+  scoredAt         DateTime?
+
+  // --- eligibility --------------------------------------------------------
+  requiresSecurityClearance Boolean            @default(false)
+  visaSponsorship           SponsorshipStatus  @default(UNKNOWN)
+  /// REQUIRED is refused at import when the user's limits say so (lib/limits.ts).
+  drivingLicence            DrivingRequirement @default(NOT_MENTIONED)
+
+  // --- link health --------------------------------------------------------
+  /// Result of the last attempt to open applyUrl and read the posting.
+  linkCheck     LinkCheck @default(NOT_CHECKED)
+  /// Human-readable reason, e.g. "blocked (403) - Glassdoor sits behind Cloudflare"
+  linkCheckNote String?
+  linkCheckedAt DateTime?
+
+  // --- tracking -----------------------------------------------------------
+  status     Status    @default(NEW)
+  pinned     Boolean   @default(false)
+  appliedAt  DateTime?
+  deadlineAt DateTime?
+
+  // --- assignment ---------------------------------------------------------
+  /**
+   * /*
+   * The take-home task an employer sets AFTER an application goes in - a coding
+   * exercise, a written test, a technical assessment. Added 2026-09-01 at
+   * The request: an assignment arrives by email and then exists nowhere,
+   * so it is invisible on a board that only tracks the application itself.
+   * `hasAssignment` is the tick. It stays true once the work is submitted, and
+   * `assignmentDoneAt` is what stops it counting as outstanding - so the record
+   * of having done a task survives, which a plain boolean would throw away.
+   */
+  hasAssignment    Boolean   @default(false)
+  /// What the employer asked for, in one line. Shown in the badge's tooltip.
+  assignmentNote   String?
+  /// When it has to be back, if a date was given. Drives the overdue colour.
+  assignmentDueAt  DateTime?
+  /// Filled when it is submitted. Set, and the job leaves the outstanding count.
+  assignmentDoneAt DateTime?
+  /// Free-form contact at the company
+  contactName      String?
+  contactEmail     String?
+
+  // --- user content (Notion-style rich notes) -----------------------------
+  /// TipTap JSON document
+  notesJson Json?
+  /// Plain-text mirror of notesJson, for search
+  notesText String? @db.Text
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  attachments       Attachment[]
+  activities        Activity[]
+  documents         Document[]
+  atsScores         AtsScore[]
+  /// Interview prep written for this specific application - see PracticeDeck.
+  practiceDecks     PracticeDeck[]
+  practiceCards     PracticeCard[]
+  /// Decks linked to this job by hand - a standing deck such as "Phone screens"
+  /// on the page of every employer it is rehearsed for. See PracticeDeckJob.
+  practiceDeckLinks PracticeDeckJob[]
+  /// The people in their network attached to this role - see Contact.
+  contacts          ContactJob[]
+  /// Certificates this advert asked for by name - written by cert:demand.
+  certMentions      CertMention[]
+  /// The research written about this employer or this interview.
+  research          ResearchJob[]
+  /// AI chats started from this job's page - see ChatThread.
+  chats             ChatThread[]
+  searchRun         SearchRun?        @relation(fields: [searchRunId], references: [id], onDelete: SetNull)
+  searchRunId       String?
+
+  @@index([bucket, fitScore])
+  @@index([track, status])
+  @@index([experienceLevel])
+  @@index([status])
+  @@index([postedAt])
+  @@index([discoveredAt])
+  @@index([company])
+  @@index([linkCheck])
+  @@index([hasAssignment])
+}
+
+/// Uploaded files: job description PDFs, screenshots pasted into the detail page.
+/// Files are written under data/uploads/ so Claude Code can read them from the repo.
+model Attachment {
+  id            String         @id @default(cuid())
+  job           Job            @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId         String
+  kind          AttachmentKind @default(OTHER)
+  filename      String // original name
+  /// Path relative to the repo root, e.g. data/uploads/<jobId>/<stored>.pdf
+  /// This is a CACHE so Claude Code can open the file directly. The bytes below
+  /// are the source of truth, because only the database gets backed up.
+  path          String
+  mimeType      String
+  size          Int
+  /// The file itself. Held in the database on purpose: data/uploads/ is not in
+  /// git, so a lost working copy used to mean lost job-description PDFs. Keeping
+  /// the bytes here means one pg_dump backs up everything, and the file can
+  /// always be downloaded again even if the folder is gone.
+  data          Bytes?
+  /// sha256 of the bytes, so a restored file can be proven intact.
+  sha256        String?
+  /// Extracted text (PDFs) so Claude can read content without opening the binary
+  extractedText String?        @db.Text
+  createdAt     DateTime       @default(now())
+
+  atsScores AtsScore[]
+
+  @@index([jobId])
+}
+
+/// Generated application artefacts (tailored CV, cover letter) kept as markdown.
+model Document {
+  id        String   @id @default(cuid())
+  job       Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId     String
+  kind      String // "cv" | "cover-letter" | "profile-paragraph" | "notes"
+  title     String
+  content   String   @db.Text
+  /// Repo path if also written to disk
+  path      String?
+  version   Int      @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([jobId, kind])
+}
+
+/// Append-only timeline shown on the job detail page.
+model Activity {
+  id        String       @id @default(cuid())
+  job       Job          @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId     String
+  type      ActivityType
+  message   String
+  meta      Json?
+  createdAt DateTime     @default(now())
+
+  @@index([jobId, createdAt])
+}
+
+/// One record per job-search session run by Claude Code, for provenance.
+model SearchRun {
+  id        String   @id @default(cuid())
+  label     String
+  /// The queries/sources used
+  queries   Json?
+  sources   String[] @default([])
+  notes     String?  @db.Text
+  jobsFound Int      @default(0)
+  /// So the dashboard's "Last search" line names the last search of the side on view.
+  track     JobTrack @default(IT)
+  createdAt DateTime @default(now())
+
+  jobs Job[]
+}
+
+/// One ATS simulation of one CV against one job posting.
+///
+/// Deliberately keyed on the attachment rather than the job: a job can have a
+/// clean CV and a highlighted copy, and a rebuild replaces the file in place,
+/// so the score has to travel with the exact bytes it was measured from. The
+/// full report is kept as JSON because it is a read-only artefact - nothing
+/// queries inside it, and the shape belongs to src/lib/ats rather than the DB.
+model AtsScore {
+  id           String      @id @default(cuid())
+  job          Job         @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId        String
+  attachment   Attachment? @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
+  attachmentId String?     @unique
+  /// Name of the document scored, kept so a deleted attachment still reads sensibly.
+  filename     String
+  /// 0-100.
+  score        Float
+  band         String
+  /// Full AtsReport - components, matched, missing, weak, issues.
+  report       Json
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  @@index([jobId])
+}
+
+// ---------------------------------------------------------------------------
+// Speaking practice - the Interviews and General English tabs
+// ---------------------------------------------------------------------------
+//
+// Added 2026-09-10. The board handles the paperwork of a job
+// hunt; this handles the part that happens out loud. Two tracks: INTERVIEW is
+// what they say to a hiring manager, GENERAL is the everyday professional and
+// polite English that surrounds it - phone calls, meetings, chasing a reply.
+//
+// The content is written by a Claude Code session into content/practice/*.json
+// and seeded, exactly like every other piece of content in this repo. What the
+// database owns on top of that is the only thing a file cannot hold: how well
+// they actually know each line, which is PracticeProgress.
+
+enum PracticeTrack {
+  INTERVIEW
+  GENERAL
+}
+
+/// What kind of drill a card is, which decides how the runner presents it.
+enum PracticeCardKind {
+  /// An interviewer asks; they answer out loud. Judged on the beats they hit.
+  QUESTION
+  /// A set phrase to have ready word for word. Judged on recall.
+  PHRASE
+  /// A short exchange - the other person speaks, they reply, they reply.
+  SCENARIO
+  /// What was said versus what it actually means. Comprehension, not production.
+  DECODER
+}
+
+/// Self-assessment after a rehearsal. Drives the scheduler, nothing else.
+enum PracticeRating {
+  AGAIN // could not produce it - show it again in this same session
+  HARD // got there, but it was a struggle
+  GOOD // said it properly
+  EASY // said it without thinking. Push it a long way out
+}
+
+/// A themed group of cards - "Tell me about yourself", "Telephone calls".
+model PracticeDeck {
+  id       String        @id @default(cuid())
+  slug     String        @unique
+  track    PracticeTrack
+  title    String
+  blurb    String        @default("")
+  /// The teaching page: the rule, why it works, the shape of a good answer.
+  /// Markdown. Read before drilling, and the reason a card is not just a phrase
+  /// with no explanation behind it.
+  teaching String?       @db.Text
+  /// lucide-react icon name, resolved in the UI against a fixed whitelist.
+  icon     String        @default("MessageSquare")
+  order    Int           @default(0)
+
+  /// Set when the deck was written for one specific application - the questions
+  /// this employer is going to ask. Null for the standing decks.
+  job   Job?    @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId String?
+
+  /// Pinned to the top of the Interviews or English tab - the deck for the
+  /// interview coming up. Added 2026-11-10: "when I have a interview I can pin
+  /// that important cards as top". Their field: practice:seed and practice:add
+  /// never write it, so a reseed cannot unpin anything.
+  pinnedAt DateTime?
+
+  /// The jobs this deck is linked to by hand, beyond the one it may have been
+  /// written for (jobId above).
+  jobLinks PracticeDeckJob[]
+
+  cards PracticeCard[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([track, order])
+  @@index([jobId])
+}
+
+/// One deck linked to one job by hand. Added 2026-11-10: "when linking to the
+/// job post, not individual cards, the main one need to be link". A deck
+/// written FOR a job already shows on its page; this is how a standing deck,
+/// or another job's deck, gets there too. Deleting either side removes only the
+/// link - the deck, its cards, their progress and the job all stay.
+model PracticeDeckJob {
+  deck   PracticeDeck @relation(fields: [deckId], references: [id], onDelete: Cascade)
+  deckId String
+  job    Job          @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId  String
+
+  createdAt DateTime @default(now())
+
+  @@id([deckId, jobId])
+  @@index([jobId])
+}
+
+model PracticeCard {
+  id     String           @id @default(cuid())
+  deck   PracticeDeck     @relation(fields: [deckId], references: [id], onDelete: Cascade)
+  deckId String
+  kind   PracticeCardKind @default(QUESTION)
+  order  Int              @default(0)
+
+  /// The question asked, the situation they are in, or the cue for a phrase.
+  prompt    String   @db.Text
+  /// When this comes up, in one line. Shown under the prompt.
+  context   String?
+  /// The answer to learn - their words, not a textbook's. This is what they rehearse.
+  answer    String   @db.Text
+  /// Other ways to say the same thing, so the same question twice does not get
+  /// the same recording back. Deliberately plural: they asked for versions.
+  variants  String[] @default([])
+  /// The beats a good answer hits. The runner checks what they said against these,
+  /// which is what makes a spoken answer markable without a human listening.
+  keyPoints String[] @default([])
+  /// What sinks the answer. Shown after the reveal, never before.
+  pitfalls  String[] @default([])
+  /// Why it is phrased this way. The register note, the British reading of it.
+  notes     String?  @db.Text
+  tags      String[] @default([])
+  /// Roughly how long the spoken answer should take, in seconds. Drives the timer.
+  seconds   Int?
+
+  /// A card can belong to one job as well as to its deck - the answer they worked
+  /// out for that employer's screening question, practised alongside the rest.
+  job   Job?    @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  jobId String?
+
+  archived  Boolean @default(false)
+  /// Stable identity within the deck, derived from the content file so that
+  /// re-seeding edited content updates a card in place instead of replacing it.
+  /// Replacing it would throw away the practice history attached to its id,
+  /// which is the one thing here that cannot be regenerated. Null for cards
+  /// added by hand rather than from a file.
+  sourceKey String?
+
+  progress PracticeProgress?
+  attempts PracticeAttempt[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([deckId, sourceKey])
+  @@index([deckId, order])
+  @@index([jobId])
+}
+
+/// How well they know one card. One row per card, created on first rehearsal.
+///
+/// Spaced repetition, because the ask was "practise even the same sentences
+/// until I remember it" - which is a scheduling problem, not a listing problem.
+/// A card they have just fluffed comes back in minutes; one they have said cleanly
+/// four times comes back in a fortnight.
+model PracticeProgress {
+  id     String       @id @default(cuid())
+  card   PracticeCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  cardId String       @unique
+
+  reps            Int             @default(0)
+  lapses          Int             @default(0)
+  /// SM-2 ease factor. 1.3 floor, 2.5 start.
+  ease            Float           @default(2.5)
+  intervalDays    Float           @default(0)
+  dueAt           DateTime        @default(now())
+  lastRating      PracticeRating?
+  /// Consecutive GOOD/EASY answers. Resets to zero on an AGAIN.
+  streak          Int             @default(0)
+  /// Best keyword coverage they have ever hit on this card, 0-1.
+  bestCoverage    Float?
+  starred         Boolean         @default(false)
+  lastPractisedAt DateTime?
+
+  updatedAt DateTime @updatedAt
+
+  @@index([dueAt])
+}
+
+/// One rehearsal of one card. Append-only, so progress over a week is visible.
+model PracticeAttempt {
+  id     String       @id @default(cuid())
+  card   PracticeCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  cardId String
+
+  /// "say" (spoken, transcribed in the browser) | "type" | "self" (reveal only)
+  mode       String         @default("self")
+  rating     PracticeRating
+  /// Fraction of the card's key points found in what they actually said, 0-1.
+  coverage   Float?
+  /// What the browser heard, or what they typed. Kept so a weak answer can be read
+  /// back and fixed rather than guessed at.
+  transcript String?        @db.Text
+  seconds    Int?
+
+  createdAt DateTime @default(now())
+
+  @@index([cardId, createdAt])
+  @@index([createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// The network - people they actually talk to
+// ---------------------------------------------------------------------------
+//
+// Added 2026-09-12:
+//
+//   "I'm doing manual talking with hiring people or any other connections I
+//    know, so I need to maintain same kind of my notes for that, also ability
+//    to Job to it, like if I get a job from them I can link it into my notes
+//    as well. Also in these note I will research about their company as well,
+//    like their linkedin, website info."
+//
+// So a Contact is one PERSON, and the research they do about their employer
+// lives in that person's notes rather than in a separate company record -
+// because the research exists to make one message to one human land better,
+// and it is worthless detached from them.
+//
+// Two things the board already proved matter, carried over deliberately:
+//  - the same TipTap notes editor, so there is one way to write in this app;
+//  - a many-to-many link to Job, because a single agency consultant covers
+//    several roles and a single role can have several people inside it.
+//
+// Everything here is entered by hand. Nothing in this repo may contact anyone:
+// see docs/outreach-playbook.md - every message is sent by the user, from their own
+// account. This is a record of conversations they have had, not an outbox.
+
+/// Where a conversation has got to. Ordered as the outreach actually proceeds,
+/// so `order` drives both the list grouping and the pipeline reading.
+enum ContactStage {
+  TO_CONTACT // researched, not yet approached
+  REQUEST_SENT // LinkedIn invitation sent, no note (the free-tier tactic)
+  CONNECTED // accepted, but nothing said yet
+  MESSAGED // the real message has gone
+  REPLIED // they answered - the only stage that proves the channel works
+  CALL_BOOKED // a call or coffee in the diary
+  REFERRED // they put their name forward, or opened a door
+  NO_REPLY // chased the agreed number of times, nothing back
+  CLOSED // finished, either way. No follow-up is owed
+}
+
+/// Why this person is worth talking to. Mirrors the four tiers in
+/// docs/outreach-playbook.md - an alumni ask replies at 40-55%, a cold one
+/// under 3%, so the tier is not decoration.
+enum ContactKind {
+  ALUMNI // from your own university. The highest-yield contact there is
+  HIRING_MANAGER // owns the team and the vacancy
+  ENGINEER // works on the team - the honest "what is it like" ask
+  INTERNAL_RECRUITER // talent acquisition inside the company
+  AGENCY // a consultant at a recruitment agency
+  FRIEND // someone they already know
+  EVENT // met at a meetup, a careers fair or an industry event
+  /// Not a person: a company worth targeting before anyone there is named.
+  /// The research lives in its notes; the people found there get cards of
+  /// their own. Added 2026-09-16 at their request.
+  COMPANY
+  OTHER
+}
+
+/// How they reached them, or would.
+enum ContactChannel {
+  LINKEDIN
+  EMAIL
+  PHONE
+  IN_PERSON
+  REFERRAL
+  OTHER
+}
+
+model Contact {
+  id String @id @default(cuid())
+
+  // --- who -----------------------------------------------------------------
+  name     String
+  /// Their job title, as their profile writes it.
+  role     String?
+  company  String         @default("")
+  location String?
+  kind     ContactKind    @default(OTHER)
+  channel  ContactChannel @default(LINKEDIN)
+
+  // --- how to reach them ---------------------------------------------------
+  /// Their own LinkedIn profile.
+  profileUrl String?
+  email      String?
+  phone      String?
+
+  // --- their employer, for the research ------------------------------------
+  /// The company website.
+  companyUrl      String?
+  /// The company's LinkedIn page, which is where the headcount and the
+  /// "who else works here" list come from.
+  companyLinkedin String?
+
+  // --- where the conversation is -------------------------------------------
+  stage    ContactStage @default(TO_CONTACT)
+  pinned   Boolean      @default(false)
+  /// Kept rather than deleted, so a dead thread cannot be re-researched from
+  /// scratch six weeks later.
+  archived Boolean      @default(false)
+  tags     String[]     @default([])
+
+  firstContactedAt DateTime?
+  lastContactedAt  DateTime?
+  /// When to nudge. The playbook's cadence is 2-3 follow-ups, 4-7 days apart,
+  /// then stop - and a cadence nobody is reminded of does not happen.
+  nextFollowUpAt   DateTime?
+  /// How many messages have gone out. Three with no reply is the stop signal.
+  messagesSent     Int       @default(0)
+
+  // --- the notes, same editor as a job -------------------------------------
+  /// TipTap JSON document. The company research lives in here.
+  notesJson Json?
+  /// Plain-text mirror, so the search box and Claude Code can both read it.
+  notesText String? @db.Text
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  jobs     ContactJob[]
+  /// The research this person is part of - see Research.
+  research ResearchContact[]
+
+  @@index([stage])
+  @@index([nextFollowUpAt])
+  @@index([company])
+  @@index([archived])
+}
+
+/// A person joined to a job. Explicit rather than implicit because the link
+/// itself carries information - "they told me about this one" is the difference
+/// between a contact and a referral, and it is the sentence they will want back
+/// when the recruiter asks how they heard about the role.
+model ContactJob {
+  contact   Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  contactId String
+  job       Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId     String
+  /// Why they are linked, in one line.
+  note      String?
+  createdAt DateTime @default(now())
+
+  @@id([contactId, jobId])
+  @@index([jobId])
+}
+
+// ---------------------------------------------------------------------------
+// Certifications - the two-year plan
+// ---------------------------------------------------------------------------
+//
+// Added 2026-09-18: a two-year plan of certificates and projects alongside the
+// job search, in priority order - certificates that help with current
+// applications first, future-ready ones (cyber, AI) after, and free routes
+// before paid ones.
+//
+// So a Certification row is two things welded together, and the seam matters:
+//
+//  - the CATALOGUE half is written in content/certifications/*.json and is
+//    overwritten on every `cert:seed`. Edit the file, never the database.
+//  - the USER'S half - status, dates, what they paid, their notes - is never touched by
+//    seeding, because it is the only part that cannot be regenerated.
+//
+// The demand fields are the answer to the question they actually asked: not
+// which certificate is respected, but which one employers keep asking for.
+// They are counted by `cert:demand` over the adverts this app already holds -
+// its own Job rows plus the LinkedIn and Glassdoor descriptions harvested into
+// data/sources. Deterministic string matching, like the ATS simulator, and
+// never a model's opinion.
+
+/// Which half of the plan a certificate serves. FREE is not a subject - it is
+/// the track they asked to see first, because a free certificate they will actually
+/// sit beats a 500 pound one they will not.
+enum CertTrack {
+  FREE
+  IT_SUPPORT
+  SOFTWARE_CLOUD
+  AI_DATA
+  CYBER
+  OTHER
+}
+
+/// When to do it. The order of this enum is the order of the page.
+enum CertPhase {
+  NOW // while job hunting, or in the first months of a job
+  NEXT // 6 to 18 months, once something is paying
+  LATER // worth knowing about, only if a role asks by name
+  FUTURE // the cyber destination - 2027 and 2028, often employer funded
+}
+
+enum CertLevel {
+  FOUNDATION
+  ASSOCIATE
+  PROFESSIONAL
+  EXPERT
+}
+
+/// Where they are with it. SHORTLIST is the default because seeding a catalogue
+/// must never look like a commitment they have made.
+enum CertStatus {
+  SHORTLIST // in the plan, not chosen
+  PLANNED // chosen, with a target date
+  STUDYING // in progress
+  BOOKED // exam booked and paid
+  PASSED // passed - goes on the CV
+  HELD // already held before this plan existed
+  DROPPED // decided against, and the reason is in the notes
+}
+
+model Certification {
+  id   String @id @default(cuid())
+  slug String @unique
+
+  // --- the catalogue half: owned by content/certifications/*.json ----------
+  name            String
+  /// The exam code employers write on adverts - SY0-701, AZ-900, CLF-C02.
+  code            String?
+  provider        String    @default("")
+  /// Every spelling an advert might use. This is what cert:demand matches on,
+  /// so a missing alias is a certificate that looks unwanted when it is not.
+  aliases         String[]  @default([])
+  track           CertTrack @default(OTHER)
+  phase           CertPhase @default(LATER)
+  level           CertLevel @default(FOUNDATION)
+  /// Exam cost in pounds. 0 means genuinely free, null means unknown.
+  costGbp         Int?
+  costNote        String?   @db.Text
+  /// Set when there is a legitimate way to pay nothing - a Microsoft training
+  /// day voucher, Coursera financial aid, a free vendor academy.
+  freeRoute       String?   @db.Text
+  examFormat      String?   @db.Text
+  studyHours      Int?
+  /// 0 for a credential that does not expire.
+  validityYears   Int?
+  url             String?
+  whatItProves    String?   @db.Text
+  /// The honest verdict for them specifically, not a sales page.
+  whyHim          String?   @db.Text
+  /// What they already have that counts towards it - the evidence bridge.
+  bridge          String?   @db.Text
+  /// The reason not to, said plainly. Every card has one.
+  watchOuts       String?   @db.Text
+  tags            String[]  @default([])
+  order           Int       @default(0)
+  /// False for a route rather than a credential - a free voucher scheme, a
+  /// course platform. Adverts name Coursera as a staff perk, so counting those
+  /// as employer demand would be a lie dressed as a number.
+  demandCountable Boolean   @default(true)
+  /// False for a certificate they added by hand in the app, which seeding then
+  /// leaves alone entirely.
+  fromFile        Boolean   @default(true)
+  archived        Boolean   @default(false)
+
+  // --- their half: never written by seeding ----------------------------------
+  status      CertStatus @default(SHORTLIST)
+  pinned      Boolean    @default(false)
+  targetDate  DateTime?
+  bookedFor   DateTime?
+  passedAt    DateTime?
+  /// What it actually cost them, which is rarely the list price.
+  costPaidGbp Int?
+  hoursDone   Int        @default(0)
+  /// TipTap JSON, the same editor as a job and a contact. Study notes, voucher
+  /// codes, what the exam was actually like.
+  notesJson   Json?
+  notesText   String?    @db.Text
+
+  // --- demand: written by cert:demand, read-only everywhere else -----------
+  /// Adverts naming it at least once. Adverts, not mentions.
+  demandAdverts   Int       @default(0)
+  /// How many adverts were scanned, so the number above has a denominator.
+  demandCorpus    Int       @default(0)
+  /// { IT_SUPPORT: n, SOFTWARE_CLOUD: n, AI_DATA: n, CYBER: n, OTHER: n }
+  demandByTrack   Json?
+  /// A few advert titles that asked for it, for the line under the bar.
+  demandSamples   Json?
+  demandCheckedAt DateTime?
+
+  mentions CertMention[]
+  /// The research that names this certificate as worth having.
+  research ResearchCert[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([track, phase, order])
+  @@index([status])
+  @@index([demandAdverts])
+  @@index([archived])
+}
+
+/// One advert on their own board that named one certificate.
+///
+/// Separate from the demand counters because a number is an argument and a
+/// list of their own jobs is evidence: pressing the count opens the adverts that
+/// asked for it, in their market, at their level.
+model CertMention {
+  certification   Certification @relation(fields: [certificationId], references: [id], onDelete: Cascade)
+  certificationId String
+  job             Job           @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId           String
+  /// The sentence the advert used, trimmed. Read before believing the count.
+  snippet         String?       @db.Text
+  createdAt       DateTime      @default(now())
+
+  @@id([certificationId, jobId])
+  @@index([jobId])
+}
+
+// ---------------------------------------------------------------------------
+// Research - the deep dive on a company, before an application or an interview
+// ---------------------------------------------------------------------------
+//
+// Added 2026-10-03:
+//
+//   "Sometime I want to do in depeth research about the company and it
+//    oppertunties to get ready or ready for interview, so I belive we need a
+//    new tab, which can be link to network, Job, those 2 are special maybe
+//    certs as well."
+//
+// A company card in the Network tab is a lead: a line of research waiting for
+// a name. This is the opposite end - a full dossier they read the night before
+// an interview, and it outlives any one job or person. So it links to all three
+// of the other records rather than living inside one of them:
+//
+//  - jobs at the company, several at once, because some employers are happy
+//    for a graduate to apply to every role that fits;
+//  - the people they have met there, so the dossier and the conversation agree;
+//  - the certificates the company's adverts and people point at.
+//
+// Same TipTap editor as everything else, so a dossier is written the same way
+// a job note is, and `research:add` puts a session's work straight into it.
+
+/// What the dossier is about.
+enum ResearchKind {
+  COMPANY // an employer: what they do, how they hire, who is inside
+  INTERVIEW // one interview: the format, the likely questions, their stories
+  EVENT // a careers fair, a meetup, an open day
+  TOPIC // a sector, a technology, a role type
+}
+
+/// How ready they are. The order of this enum is the order of the page.
+enum ResearchStatus {
+  TO_DO // worth researching, not started
+  RESEARCHING // in progress
+  READY // good enough to apply or walk into the interview with
+  DONE // used - the interview happened, or the window closed
+}
+
+model Research {
+  id String @id @default(cuid())
+
+  title    String
+  /// The employer, when there is one. Drives the "on your board" suggestions.
+  company  String         @default("")
+  kind     ResearchKind   @default(COMPANY)
+  status   ResearchStatus @default(TO_DO)
+  /// One or two lines: why this is worth the time, and what to do next.
+  summary  String?        @db.Text
+  location String?
+
+  websiteUrl  String?
+  careersUrl  String?
+  linkedinUrl String?
+
+  /// When it has to be ready - an interview, a fair, the date roles open.
+  readyBy DateTime?
+
+  pinned   Boolean  @default(false)
+  archived Boolean  @default(false)
+  tags     String[] @default([])
+
+  /// TipTap JSON - the dossier itself.
+  notesJson Json?
+  /// Plain-text mirror, so the search box and Claude Code can both read it.
+  notesText String? @db.Text
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  jobs     ResearchJob[]
+  contacts ResearchContact[]
+  certs    ResearchCert[]
+
+  @@index([status])
+  @@index([company])
+  @@index([archived])
+  @@index([readyBy])
+}
+
+/// A dossier joined to a job. The note says why - "the role she named at the fair".
+model ResearchJob {
+  research   Research @relation(fields: [researchId], references: [id], onDelete: Cascade)
+  researchId String
+  job        Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobId      String
+  note       String?
+  createdAt  DateTime @default(now())
+
+  @@id([researchId, jobId])
+  @@index([jobId])
+}
+
+/// A dossier joined to a person in the network.
+model ResearchContact {
+  research   Research @relation(fields: [researchId], references: [id], onDelete: Cascade)
+  researchId String
+  contact    Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  contactId  String
+  note       String?
+  createdAt  DateTime @default(now())
+
+  @@id([researchId, contactId])
+  @@index([contactId])
+}
+
+/// A dossier joined to a certificate the company's adverts or people point at.
+model ResearchCert {
+  research        Research      @relation(fields: [researchId], references: [id], onDelete: Cascade)
+  researchId      String
+  certification   Certification @relation(fields: [certificationId], references: [id], onDelete: Cascade)
+  certificationId String
+  note            String?
+  createdAt       DateTime      @default(now())
+
+  @@id([researchId, certificationId])
+  @@index([certificationId])
+}
+
+// ---------------------------------------------------------------------------
+// The vault - every personal file, held in the database (2026-11-02)
+// ---------------------------------------------------------------------------
+//
+// The plan is in docs/storage-migration-plan.md. The repo is becoming a public
+// app, so nothing personal may live in git: the CVs, the letters, the profile,
+// the research, the practice decks. They live here instead, and one pg_dump is
+// a complete copy of everything. `npm run vault -- push` stores the files from
+// disk, `vault -- pull` writes them back out, and `vault -- verify` proves the
+// two agree hash for hash.
+//
+// Attachments (job uploads) predate this and already hold their own bytes, so
+// they are not duplicated here.
+
+/// File contents keyed by their sha256. Binary files (a .docx, a .pdf) live here
+/// once, however many paths or revisions point at the same bytes. Read and write
+/// it only through web/src/lib/storage.ts, which is the seam for an S3 driver.
+model Blob {
+  sha256    String   @id
+  size      Int
+  data      Bytes
+  createdAt DateTime @default(now())
+
+  docs      Doc[]
+  revisions DocRevision[]
+}
+
+/// One file, under its path relative to the repo root (`profile/master-cv.md`).
+/// Text is stored as text so it can be searched and diffed; anything that does
+/// not round-trip as UTF-8 is a blob. `sha256` is always the hash of the exact
+/// bytes on disk, which is what verify compares.
+model Doc {
+  id        String    @id @default(cuid())
+  path      String    @unique
+  /// "text" or "blob"
+  kind      String
+  text      String?   @db.Text
+  blob      Blob?     @relation(fields: [blobSha], references: [sha256])
+  blobSha   String?
+  sha256    String
+  size      Int
+  /// Revision number of the current content.
+  rev       Int       @default(1)
+  /// Set when the file disappeared from disk. Kept, never deleted, so a
+  /// mistaken delete is recoverable from the revisions.
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  revisions DocRevision[]
+
+  @@index([deletedAt])
+}
+
+/// Every version a Doc has ever had, including the current one.
+model DocRevision {
+  id        String   @id @default(cuid())
+  doc       Doc      @relation(fields: [docId], references: [id], onDelete: Cascade)
+  docId     String
+  rev       Int
+  text      String?  @db.Text
+  blob      Blob?    @relation(fields: [blobSha], references: [sha256])
+  blobSha   String?
+  sha256    String
+  size      Int
+  /// Where the revision came from: "import", "push", "app", "delete".
+  source    String
+  createdAt DateTime @default(now())
+
+  @@unique([docId, rev])
+}
+
+/// Small pieces of app state that are rewritten whole: the Apply next list
+/// (`priority`), and snapshots of the spend ledgers. Replaces data/priority.json.
+model AppState {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// The harvest archive - every advert any source has ever returned (2026-11-02)
+// ---------------------------------------------------------------------------
+//
+// Decided 2026-11-02: raw harvests are kept for good, for research,
+// not expired after 30 days. data/sources/ holds the files; this is the same
+// adverts deduplicated - one row per advert however many daily runs saw it.
+// `npm run harvest:archive` fills it, idempotently.
+//
+// BACKUPS: the data of these two tables is left OUT of the daily dump (it would
+// more than double it) and goes into its own harvest-archive-<stamp>.dump,
+// written only when the archive has changed. restore-db.ps1 restores both.
+
+/// One advert. `key` is `<source>:<the board's own id>` when the board gives one,
+/// otherwise `url:<the normalised link>`.
+model HarvestAdvert {
+  key            String    @id
+  source         String
+  sourceJobId    String?
+  url            String
+  title          String
+  company        String?
+  location       String?
+  postedAt       DateTime?
+  /// The longest description any run returned.
+  description    String?   @db.Text
+  descLength     Int       @default(0)
+  salaryRaw      String?
+  employmentType String?
+  workMode       String?
+  /// IT, OTHER, or both - which side's searches found it.
+  sides          String[]
+  /// The record exactly as harvested (the one with the longest description).
+  raw            Json
+  firstSeenAt    DateTime
+  lastSeenAt     DateTime
+  /// How many harvest files it appeared in.
+  seenCount      Int       @default(1)
+  firstFile      String
+  lastFile       String
+  /// The three below are for the Collected adverts screen (lib/adverts.ts, 2026-12-26).
+  /// A stored day, when the source gave one.
+  closingAt      DateTime?
+  /// ISO code, when the source knows which country its results are from.
+  countryCode    String?
+  /// When the user pressed Hide. The archive never writes it, so it survives a re-read.
+  hiddenAt       DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([company])
+  @@index([postedAt])
+  @@index([lastSeenAt])
+  @@index([source])
+}
+
+/// Every harvest file already read into the archive, so a rerun skips it.
+model HarvestFile {
+  /// Path under data/sources/, e.g. "reed-scotland-2026-10-20-07-01.json"
+  name       String    @id
+  sha256     String
+  ranAt      DateTime?
+  records    Int
+  adverts    Int
+  importedAt DateTime  @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// AI chat - any LLM, inside the app (2026-11-08)
+// ---------------------------------------------------------------------------
+//
+// Their words, 2026-11-08: "develop new feature for the Connecting LLM, This could
+// be through API key or Using Local LLM like Olama or LM studio, And there will
+// be a new chat window ... and also the LLM chat can be trigger within a job
+// window, which will automatically can link to the job details. So main target
+// is to make this app self sustain without even Claude code as well."
+//
+// A provider is one connection (a cloud API with a key, or a model server on
+// this PC). A thread is one conversation, optionally about one job. Claude Code
+// in the terminal is unaffected and still does everything it did before.
+
+/// Which wire protocol a provider speaks. Everything that is not Anthropic or
+/// Ollama's native API is OpenAI-compatible: OpenAI itself, Gemini, OpenRouter,
+/// Groq, Mistral, LM Studio, vLLM, llama.cpp's server.
+enum LlmKind {
+  ANTHROPIC
+  OPENAI_COMPATIBLE
+  OLLAMA
+  /// A coding agent installed on this PC and signed in by the user themselves
+  /// (2026-11-22, queue item 2b) - Claude Code today. The app starts it headless
+  /// for each message, with the Waypoint MCP server as its only tools.
+  /// baseUrl holds the path to its executable, or "" to find it on PATH.
+  AGENT_CLI
+}
+
+model LlmProvider {
+  id            String    @id @default(cuid())
+  /// What they call it - "Claude API", "Ollama on this PC".
+  name          String
+  kind          LlmKind
+  /// The preset it was made from (lib/llm/catalog.ts). Help text and quirks only.
+  preset        String    @default("custom")
+  baseUrl       String
+  /// AES-256-GCM ciphertext of the API key (lib/llm/secret.ts). Never sent to the
+  /// browser, and unreadable in a backup without web/.llm-secret.
+  apiKeyEnc     String?
+  /// Or the name of a variable in web/.env that holds the key. Wins over apiKeyEnc.
+  apiKeyEnv     String?
+  /// The model a new chat starts on.
+  model         String    @default("")
+  /// Tokens the model can see at once. Sizes Ollama's num_ctx and decides how much
+  /// history fits.
+  contextWindow Int       @default(32000)
+  /// Longest reply. Anthropic requires one; elsewhere it is sent only when set.
+  maxTokens     Int?
+  temperature   Float?
+  isDefault     Boolean   @default(false)
+  enabled       Boolean   @default(true)
+  lastTestAt    DateTime?
+  lastTestOk    Boolean?
+  lastTestNote  String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  threads ChatThread[]
+}
+
+model ChatThread {
+  id         String       @id @default(cuid())
+  title      String       @default("New chat")
+  /// The job this chat is about. Its details go into every message's context.
+  /// SetNull, not Cascade: deleting a job leaves the conversation readable.
+  job        Job?         @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  jobId      String?
+  /// "Title - Company", kept so a chat whose job was deleted still says what it was about.
+  jobLabel   String?
+  provider   LlmProvider? @relation(fields: [providerId], references: [id], onDelete: SetNull)
+  providerId String?
+  model      String?
+  /// Which context blocks are switched on (ids from lib/llm/catalog.ts).
+  context    String[]     @default([])
+  /// The agent CLI session this chat continues (AGENT_CLI connections only). Set on
+  /// the first message, reset when the connection changes or a reply is regenerated.
+  agentSessionId String?
+  pinned     Boolean      @default(false)
+  archived   Boolean      @default(false)
+  createdAt  DateTime     @default(now())
+  updatedAt  DateTime     @updatedAt
+
+  messages ChatMessage[]
+
+  @@index([jobId])
+  @@index([archived, updatedAt])
+}
+
+enum ChatRole {
+  USER
+  ASSISTANT
+}
+
+model ChatMessage {
+  id           String     @id @default(cuid())
+  thread       ChatThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  threadId     String
+  role         ChatRole
+  content      String     @db.Text
+  /// A reasoning model's thinking, when the provider sends it separately.
+  thinking     String?    @db.Text
+  /// Who wrote it. Kept on the message because a thread can change model.
+  providerName String?
+  model        String?
+  inputTokens  Int?
+  outputTokens Int?
+  durationMs   Int?
+  /// "ok", "stopped" (they pressed stop) or "error" (the provider failed).
+  status       String     @default("ok")
+  error        String?
+  createdAt    DateTime   @default(now())
+
+  @@index([threadId, createdAt])
+}

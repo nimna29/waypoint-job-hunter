@@ -1,0 +1,124 @@
+# The desktop app's installers - Part 4 of making Waypoint - Job Hunter installable.
+#
+#   Windows  Waypoint-Job-Hunter-Setup-<v>-win-x64.exe     installer (per user, no admin)
+#            Waypoint-Job-Hunter-Portable-<v>-win-x64.zip  unzip and run; data stays in the folder
+#   macOS    Waypoint-Job-Hunter-<v>-mac-arm64.dmg          Apple Silicon
+#            Waypoint-Job-Hunter-<v>-mac-x64.dmg            Intel
+#   Linux    Waypoint-Job-Hunter-<v>-linux-x86_64.AppImage  any distribution
+#            Waypoint-Job-Hunter-<v>-linux-amd64.deb        Debian / Ubuntu
+#
+# Each platform builds on its own runner, because Postgres, the Prisma engine
+# and the PDF reader's canvas are native code installed per platform.
+#
+# Runs by hand (Actions > Desktop builds > Run workflow), which leaves the files
+# as downloadable artifacts, or on a version tag (git tag v1.0.0 && git push
+# --tags), which also attaches them to a DRAFT GitHub release to check and
+# publish. Never on an ordinary push: on a private repository the macOS jobs
+# cost ten minutes of the monthly allowance for every minute they run.
+#
+# Unsigned for now (macOS gets an ad-hoc signature, which Apple Silicon needs
+# to run it at all). Windows SmartScreen says "Windows protected your PC" (More
+# info > Run anyway). macOS refuses the first launch; then System Settings >
+# Privacy & Security > Open Anyway, or `xattr -cr "/Applications/Waypoint - Job Hunter.app"`.
+# Signing (a Windows certificate, an Apple Developer ID) is a later step.
+name: Desktop builds
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest, dist: "dist:win" }
+          - { name: mac-arm64, os: macos-latest, dist: "dist:mac" }
+          - { name: mac-x64, os: macos-15-intel, dist: "dist:mac" }
+          # The oldest supported Ubuntu, so the AppImage's glibc floor stays low
+          # and it runs on as many distributions as possible.
+          - { name: linux-x64, os: ubuntu-22.04, dist: "dist:linux" }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            desktop/package-lock.json
+
+      # Prisma picks its query engine by the OpenSSL it finds at run time. The
+      # runner's own is Debian / OpenSSL 3; add the other common ones so the
+      # Linux app also starts on older Debian/Ubuntu and on Fedora/RHEL. Done
+      # here, not in schema.prisma, so a developer's machine downloads none.
+      - name: Prisma engines for every common Linux
+        if: runner.os == 'Linux'
+        run: node desktop/scripts/prisma-linux-targets.mjs
+
+      - name: Install the web app
+        working-directory: web
+        run: npm ci
+
+      - name: Generate the Prisma client
+        working-directory: web
+        run: npx prisma generate
+
+      - name: Install the desktop shell
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build the web app for the desktop
+        working-directory: desktop
+        run: npm run prepare:web
+
+      - name: Package
+        working-directory: desktop
+        env:
+          # No signing certificate yet - do not go looking for one.
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run ${{ matrix.dist }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: waypoint-job-hunter-${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            desktop/dist/*.exe
+            desktop/dist/*.zip
+            desktop/dist/*.dmg
+            desktop/dist/*.AppImage
+            desktop/dist/*.deb
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - run: ls -la artifacts
+      - uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          generate_release_notes: true
+          files: artifacts/*

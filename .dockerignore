@@ -1,0 +1,27 @@
+# The Docker build sees ONLY what is listed here. This repository's working
+# copy holds personal files (profile/, applications/, data/, the vault's
+# folders, .env files, API-key secrets), and an allowlist is the only way to be
+# sure none of them ever lands in an image layer.
+*
+!Dockerfile
+!docker/start.mjs
+!desktop/package.json
+!desktop/package-lock.json
+!desktop/scripts/prepare-web.mjs
+!desktop/src/migrate.js
+!web
+
+# ...and inside web/, nothing generated, local or secret.
+web/node_modules
+web/.next
+web/.next-*
+web/dist
+web/.env
+web/.env.*
+web/.llm-secret
+web/applications
+web/*.log
+web/.vault-autopush.log
+web/tsconfig.tsbuildinfo
+web/job-hunter.config.json
+web/.vault-state.json

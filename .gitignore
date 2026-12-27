@@ -1,0 +1,57 @@
+# Uploaded and generated files.
+#
+# CLAUDE.md has always said data/uploads/ is not in git, but nothing enforced
+# it - the folder was simply never added. `git add -A` would have committed
+# every job-description PDF, AI-detection report and generated .docx sitting
+# there. The bytes belong in the database, which is what `npm run db:backup`
+# captures; the folder on disk is only a convenience copy so files can be read
+# straight from the repo.
+data/uploads/
+
+# data/sources/ has its own .gitignore (everything except the .gitignore itself).
+
+# Results that may only be kept for a day (web/src/lib/brave.ts).
+data/tmp/
+
+# Dev server log, written when `npm run dev` is started detached.
+web/dev.log
+# Opens the API keys stored for the AI chat (web/src/lib/llm/secret.ts). Never commit it.
+web/.llm-secret
+
+# Local environment
+.env
+.env.local
+
+# The vault's record of what was last pushed or pulled, per machine.
+.vault-state.json
+
+# Personal files - out of git since 2026-11-02 (docs/storage-migration-plan.md,
+# phase 6). They stay on disk and live in the database vault: `npm run vault --
+# push` stores them, `pull` writes them back. Keep this list the same as
+# SCOPE_DIRS / SCOPE_FILES in web/scripts/vault.ts - a personal file that is
+# neither here-and-vaulted nor in git is protected by nothing.
+/.claude/
+/applications/
+/assessments/
+/content/
+/data/certs/
+/data/inbox/
+/docs/
+/profile/
+/CLAUDE.md
+/HANDOFF.md
+# Documents kept loose in the data folder - a CV as PDF and Word, a writing
+# sample. Personal, kept in the vault; matched by type, not by anyone's name.
+/*.pdf
+/*.docx
+/*.txt
+/data/board.md
+~$*
+
+# Per-computer settings (Settings > Storage & folders): the backup folder and
+# the CV template. Machine-specific paths, so never in git or in a backup.
+/job-hunter.config.json
+# The default backup folder, when none is chosen in Settings.
+/data/backups/
+# Bundled scripts for the packaged app (npm run build:scripts).
+web/dist/

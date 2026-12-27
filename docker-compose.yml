@@ -1,0 +1,88 @@
+# Waypoint - Job Hunter in Docker - the web version.
+#
+#   docker compose up -d          build and start the app and its database
+#   open http://localhost:37372
+#   docker compose down           stop (your data stays in the volumes)
+#
+# Full instructions: INSTALL.md.
+#
+# There is no login: anyone who can reach the app can read and change
+# everything in it. So both ports are published on 127.0.0.1 only - this
+# computer, not the network. Do not change that without putting the app behind
+# something that does authenticate.
+#
+# Developing instead? Start only the database and run `npm run dev` in web/:
+#   docker compose up -d postgres
+#
+# ITS OWN NAMES (2026-11-22). Everything here is called waypoint - the project,
+# the containers (waypoint-db, waypoint-app), the volumes (waypoint_pgdata,
+# waypoint_data) and the database port (5434) - so it never touches the older
+# Job Hunter stack (job-hunter-db on 5433) on the same computer. Data moves
+# across with Settings > Backup & restore, never by sharing a container.
+#
+# A second, throwaway copy for testing a fresh install, beside the first:
+#   JOBHUNTER_NAME=waypoint-test JOBHUNTER_DB_PORT=5435 JOBHUNTER_PORT=37373 \
+#     docker compose -p waypoint-test up -d
+# (and `docker compose -p waypoint-test down -v` deletes it again).
+
+name: waypoint
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: ${JOBHUNTER_NAME:-waypoint}-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: jobhunter
+      POSTGRES_PASSWORD: jobhunter
+      POSTGRES_DB: jobhunter
+    # Host port 5434 (5432 is often taken by another Postgres, and the older
+    # Job Hunter database uses 5433), for `npm run dev` and psql. Loopback only:
+    # with this well-known password, it must never be reachable from the network.
+    ports:
+      - "127.0.0.1:${JOBHUNTER_DB_PORT:-5434}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jobhunter -d jobhunter"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    # Built here by default. To use the published image instead of building:
+    #   WAYPOINT_IMAGE=ghcr.io/nimna29/waypoint-job-hunter:latest docker compose up -d --no-build
+    # (`docker compose pull app` fetches a newer one). See INSTALL.md.
+    image: ${WAYPOINT_IMAGE:-waypoint-job-hunter:local}
+    container_name: ${JOBHUNTER_NAME:-waypoint}-app
+    restart: unless-stopped
+    # tini as PID 1, so `docker compose stop` shuts the server down cleanly.
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://jobhunter:jobhunter@postgres:5432/jobhunter?schema=public
+      # Your time zone, so the daily harvest (Settings > Sources) runs at your
+      # local time rather than UTC. Set TZ before `docker compose up` to change it.
+      TZ: ${TZ:-Europe/London}
+    ports:
+      # 37372, not 37370 (`npm run dev`) or 37371 (the desktop app), so all
+      # three can run side by side. Set JOBHUNTER_PORT to use another.
+      - "127.0.0.1:${JOBHUNTER_PORT:-37372}:3000"
+    volumes:
+      # Uploads, CVs and letters, backups, settings and the key that encrypts
+      # stored AI API keys. Back it up with Settings > Backup & restore.
+      - data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
+# Named by the project: waypoint_pgdata and waypoint_data (waypoint-test_... for the test copy).
+volumes:
+  pgdata:
+  data:

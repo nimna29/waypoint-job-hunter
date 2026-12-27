@@ -1,0 +1,5 @@
+node_modules/
+# npm run prepare:web
+build/
+# electron-builder output
+dist/

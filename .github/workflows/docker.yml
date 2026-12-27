@@ -1,0 +1,94 @@
+# The web version's Docker image, published to GitHub Container Registry, so a
+# Docker user can pull it instead of building it (queue item 5, 2026-11-22).
+#
+#   ghcr.io/nimna29/waypoint-job-hunter:1.2.3   a release (and :1.2, :latest)
+#   ghcr.io/nimna29/waypoint-job-hunter:sha-<7> a hand-run build of a commit
+#
+# Runs by hand (Actions > Docker image > Run workflow), or on a version tag
+# (git tag v1.2.3 && git push --tags), the same trigger as the desktop
+# installers. Never on an ordinary push.
+#
+# A tag builds linux/amd64 and linux/arm64 (Apple Silicon Macs, Raspberry Pi
+# and ARM servers); arm64 runs under QEMU emulation and takes the longer part
+# of the run. A hand run builds amd64 only unless "arm64" is ticked.
+#
+# The image is the Dockerfile's: it holds no .env, secret or personal file
+# (.dockerignore is an allowlist and prepare-web.mjs fails if one got in).
+# While the repository is private, so is the package; it goes public with the
+# repository (Package settings > Change visibility).
+name: Docker image
+
+on:
+  workflow_dispatch:
+    inputs:
+      arm64:
+        description: "Also build linux/arm64 (emulated, slower)"
+        type: boolean
+        default: false
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Build and push
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: QEMU, for the arm64 build
+        if: github.event_name == 'push' || inputs.arm64
+        uses: docker/setup-qemu-action@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ github.event_name == 'push' }}
+            type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
+          labels: |
+            org.opencontainers.image.title=Waypoint - Job Hunter
+            org.opencontainers.image.description=A job-search app that runs on your own computer. No login: publish it on 127.0.0.1 only.
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ (github.event_name == 'push' || inputs.arm64) && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # GitHub's own cache, so a second build reuses the npm install layers.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Say where it is
+        run: |
+          {
+            echo "### Docker image pushed"
+            echo
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+            echo
+            echo 'Use it: `WAYPOINT_IMAGE=<one of the above> docker compose up -d --no-build`'
+          } >> "$GITHUB_STEP_SUMMARY"

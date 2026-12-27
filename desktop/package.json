@@ -1,0 +1,158 @@
+{
+  "name": "job-hunter-desktop",
+  "productName": "Waypoint - Job Hunter",
+  "version": "1.0.0",
+  "description": "Waypoint - Job Hunter: a job-search command centre, as a desktop app",
+  "private": true,
+  "type": "module",
+  "main": "src/main.js",
+  "scripts": {
+    "prepare:web": "node scripts/prepare-web.mjs",
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder --publish never",
+    "dist:win": "electron-builder --win nsis --publish never && node scripts/portable-zip.mjs",
+    "dist:mac": "electron-builder --mac dmg --publish never",
+    "dist:linux": "electron-builder --linux AppImage deb --publish never",
+    "icon": "node scripts/make-icon.mjs",
+    "dist:portable": "node scripts/portable-zip.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0",
+    "embedded-postgres": "^17.12.0-beta.19"
+  },
+  "overrides": {
+    "minimatch@>=7.0.0 <11.0.1": "^11.0.9",
+    "semver@>=7.0.0 <7.8.6": "^7.8.6",
+    "tar@<8.0.2": "^8.2.1"
+  },
+  "author": "Nimna Niwarthana",
+  "license": "MIT",
+  "homepage": "https://github.com/nimna29/waypoint-job-hunter",
+  "build": {
+    "appId": "com.jobhunter.desktop",
+    "productName": "Waypoint - Job Hunter",
+    "directories": {
+      "output": "dist",
+      "buildResources": "resources"
+    },
+    "files": [
+      "src/**/*",
+      "package.json",
+      "resources/icon.png"
+    ],
+    "extraResources": [
+      {
+        "from": "build/web",
+        "to": "web",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "extraResources": [
+        {
+          "from": "node_modules/@embedded-postgres/windows-x64/native",
+          "to": "postgres",
+          "filter": [
+            "**/*",
+            "!doc/**",
+            "!include/**",
+            "!share/locale/**",
+            "!lib/pgxs/**",
+            "!lib/postgresql/pgxs/**",
+            "!lib/*.lib",
+            "!bin/wx*.dll",
+            "!bin/testplug.dll",
+            "!bin/libecpg*.dll",
+            "!bin/libpgtypes.dll"
+          ]
+        }
+      ],
+      "icon": "resources/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Waypoint-Job-Hunter-Setup-${version}-win-x64.${ext}",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Waypoint - Job Hunter",
+      "deleteAppDataOnUninstall": false
+    },
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.productivity",
+      "extraResources": [
+        {
+          "from": "node_modules/@embedded-postgres/darwin-${arch}/native",
+          "to": "postgres",
+          "filter": [
+            "**/*",
+            "!doc/**",
+            "!include/**",
+            "!share/locale/**",
+            "!lib/pgxs/**",
+            "!lib/postgresql/pgxs/**",
+            "!lib/*.a",
+            "!lib/pkgconfig/**"
+          ]
+        }
+      ],
+      "icon": "resources/icon-mac.png",
+      "artifactName": "Waypoint-Job-Hunter-${version}-mac-${arch}.${ext}",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Office",
+      "extraResources": [
+        {
+          "from": "node_modules/@embedded-postgres/linux-${arch}/native",
+          "to": "postgres",
+          "filter": [
+            "**/*",
+            "!doc/**",
+            "!include/**",
+            "!share/locale/**",
+            "!lib/pgxs/**",
+            "!lib/postgresql/pgxs/**",
+            "!lib/*.a",
+            "!lib/pkgconfig/**"
+          ]
+        }
+      ],
+      "icon": "resources/icon.png",
+      "executableName": "waypoint-job-hunter",
+      "synopsis": "A job-search command centre",
+      "maintainer": "Nimna Niwarthana",
+      "artifactName": "Waypoint-Job-Hunter-${version}-linux-${arch}.${ext}"
+    },
+    "electronLanguages": [
+      "en-GB",
+      "en-US"
+    ],
+    "publish": null,
+    "dmg": {
+      "artifactName": "Waypoint-Job-Hunter-${version}-mac-${arch}.${ext}"
+    },
+    "afterPack": "scripts/after-pack.cjs"
+  }
+}
