@@ -70,8 +70,14 @@ function writable(dir) {
   }
 }
 
-/** A data folder that already holds a database, so it is someone's data and not a fresh start. */
-const hasDatabase = (dir) => fs.existsSync(path.join(dir, "postgres"));
+/**
+ * A data folder that already holds a database, so it is someone's data and not
+ * a fresh start. A function declaration on purpose, like writable(): dataFolder()
+ * runs above, while this file is still loading, and a const would not exist yet.
+ */
+function hasDatabase(dir) {
+  return fs.existsSync(path.join(dir, "postgres"));
+}
 
 /**
  * Where everything is kept. JOBHUNTER_DESKTOP_HOME wins (tests). Then the
